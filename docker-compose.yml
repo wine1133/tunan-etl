@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    environment:
+      PORT: 9090
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      GRAPHRAG_LLM_MODEL: ${GRAPHRAG_LLM_MODEL:-deepseek-chat}
+      GRAPHRAG_SECRET_KEY: ${GRAPHRAG_SECRET_KEY:-}
+    volumes:
+      - ./backend/data:/app/backend/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://app:9090
+    depends_on:
+      app:
+        condition: service_healthy

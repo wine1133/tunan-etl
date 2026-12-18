@@ -1,0 +1,19 @@
+# Python / backend runtime
+.venv/
+__pycache__/
+*.py[cod]
+backend/data/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local environment
+.env
+.DS_Store
+Thumbs.db
+
+# Local preview helpers
+frontend/preview.*
+frontend/.vite/
+.publish-gh-pages/
