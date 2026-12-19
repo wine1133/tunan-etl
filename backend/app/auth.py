@@ -15,7 +15,7 @@ SECRET_FILE = DATA_DIR / ".jwt_secret"
 
 
 def get_secret() -> str:
-    env = os.getenv("GRAPHRAG_SECRET_KEY") or os.getenv("SECRET_KEY")
+    env = os.getenv("TUNAN_SECRET_KEY") or os.getenv("SECRET_KEY")
     if env:
         return env
     if SECRET_FILE.exists():
@@ -77,12 +77,12 @@ def current_user(
 ) -> dict:
     token = extract_token(x_token, authorization)
     if not token:
-        raise HTTPException(status_code=401, detail="请先登录")
+        raise HTTPException(status_code=401, detail="请先登录后再继续")
     payload = decode_token(token)
     user_id = int(payload.get("sub", 0))
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT id, username, nickname, role, status, created_at FROM users WHERE id = ?",
+            "SELECT id, username, nickname, role, avatar_color, status, created_at FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     if not row or row["status"] != "ACTIVE":
@@ -90,7 +90,7 @@ def current_user(
     return dict(row)
 
 
-def require_admin(user: dict = None) -> dict:
-    if not user or user.get("role") != "ADMIN":
+def require_admin(user: dict) -> dict:
+    if user.get("role") != "ADMIN":
         raise HTTPException(status_code=403, detail="需要管理员权限")
     return user

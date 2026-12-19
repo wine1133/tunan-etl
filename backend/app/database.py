@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.getenv("GRAPHRAG_DATA_DIR", str(BASE_DIR / "data")))
+DATA_DIR = Path(os.getenv("TUNAN_DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = Path(os.getenv("GRAPHRAG_DB_PATH", str(DATA_DIR / "graphrag.db")))
+DB_PATH = Path(os.getenv("TUNAN_DB_PATH", str(DATA_DIR / "tunan.db")))
 
 
 def utcnow() -> str:
@@ -25,6 +25,7 @@ def get_conn() -> Iterator[sqlite3.Connection]:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     try:
         yield conn
         conn.commit()
@@ -41,226 +42,130 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     nickname TEXT NOT NULL DEFAULT '',
-    role TEXT NOT NULL DEFAULT 'USER' CHECK(role IN ('ADMIN', 'USER')),
-    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    role TEXT NOT NULL DEFAULT 'USER' CHECK(role IN ('ADMIN', 'USER', 'VIEWER')),
+    avatar_color TEXT NOT NULL DEFAULT '#2038F5',
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'DISABLED')),
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS knowledge_bases (
+CREATE TABLE IF NOT EXISTS connectors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    description TEXT NOT NULL DEFAULT '',
-    color TEXT NOT NULL DEFAULT '#1D6B78',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS documents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kb_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    file_type TEXT NOT NULL DEFAULT 'TXT',
-    size INTEGER NOT NULL DEFAULT 0,
-    pages INTEGER NOT NULL DEFAULT 1,
-    process_stage TEXT NOT NULL DEFAULT '待解析',
-    progress INTEGER NOT NULL DEFAULT 0,
-    summary TEXT NOT NULL DEFAULT '',
-    raw_content TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL,
+    category TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'disconnected' CHECK(status IN ('connected', 'disconnected', 'degraded')),
+    icon_key TEXT NOT NULL DEFAULT 'database',
+    color TEXT NOT NULL DEFAULT '#2038F5',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    last_sync_at TEXT,
+    health_score INTEGER NOT NULL DEFAULT 100,
+    records_synced INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS document_tasks (
+CREATE TABLE IF NOT EXISTS pipelines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    stage TEXT NOT NULL,
-    status TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    finished_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS doc_elements (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    element_type TEXT NOT NULL DEFAULT 'text',
-    title TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL,
-    page_no INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS knowledge_chunks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    kb_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    element_id INTEGER REFERENCES doc_elements(id) ON DELETE SET NULL,
-    chunk_type TEXT NOT NULL DEFAULT 'text',
-    title TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL,
-    token_count INTEGER NOT NULL DEFAULT 0,
-    embedding TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS entities (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kb_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    category TEXT NOT NULL DEFAULT '概念',
     description TEXT NOT NULL DEFAULT '',
-    confidence REAL NOT NULL DEFAULT 0.8,
-    status TEXT NOT NULL DEFAULT '已确认',
-    created_at TEXT NOT NULL,
-    UNIQUE(kb_id, name)
-);
-
-CREATE TABLE IF NOT EXISTS relations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kb_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
-    source_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    target_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    relation_type TEXT NOT NULL,
-    evidence TEXT NOT NULL DEFAULT '',
-    confidence REAL NOT NULL DEFAULT 0.78,
-    status TEXT NOT NULL DEFAULT '已确认',
-    created_at TEXT NOT NULL,
-    UNIQUE(kb_id, source_id, target_id, relation_type)
-);
-
-CREATE TABLE IF NOT EXISTS entity_mentions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    chunk_id INTEGER REFERENCES knowledge_chunks(id) ON DELETE SET NULL,
-    quote TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS qa_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL DEFAULT '新对话',
+    folder TEXT NOT NULL DEFAULT '默认空间',
+    owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('online', 'paused', 'draft', 'error')),
+    schedule TEXT NOT NULL DEFAULT '手动触发',
+    schedule_enabled INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'batch' CHECK(mode IN ('batch', 'stream', 'agent')),
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_connector_id INTEGER REFERENCES connectors(id) ON DELETE SET NULL,
+    target_name TEXT NOT NULL DEFAULT '数据湖',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    quality_rules_json TEXT NOT NULL DEFAULT '[]',
+    last_run_at TEXT,
+    last_run_status TEXT NOT NULL DEFAULT 'pending',
+    success_rate REAL NOT NULL DEFAULT 100,
+    avg_duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS qa_messages (
+CREATE TABLE IF NOT EXISTS pipeline_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id INTEGER NOT NULL REFERENCES qa_sessions(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-    content TEXT NOT NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
+    pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+    trigger TEXT NOT NULL DEFAULT 'manual' CHECK(trigger IN ('manual', 'schedule', 'api', 'agent')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'running', 'success', 'failed', 'cancelled')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    rows_read INTEGER NOT NULL DEFAULT 0,
+    rows_written INTEGER NOT NULL DEFAULT 0,
+    rows_rejected INTEGER NOT NULL DEFAULT 0,
+    bytes_processed INTEGER NOT NULL DEFAULT 0,
+    quality_score REAL NOT NULL DEFAULT 100,
+    logs_json TEXT NOT NULL DEFAULT '[]',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
-CREATE TABLE IF NOT EXISTS message_references (
+CREATE TABLE IF NOT EXISTS datasets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id INTEGER NOT NULL REFERENCES qa_messages(id) ON DELETE CASCADE,
-    chunk_id INTEGER,
-    document_id INTEGER,
-    title TEXT NOT NULL DEFAULT '',
-    quote TEXT NOT NULL DEFAULT '',
-    score REAL NOT NULL DEFAULT 0,
-    page_no INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS research_skills (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    table_name TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
+    domain TEXT NOT NULL DEFAULT '业务数据',
+    owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    source_connector_id INTEGER REFERENCES connectors(id) ON DELETE SET NULL,
+    pipeline_id INTEGER REFERENCES pipelines(id) ON DELETE SET NULL,
+    rows_count INTEGER NOT NULL DEFAULT 0,
+    columns_json TEXT NOT NULL DEFAULT '[]',
+    sample_json TEXT NOT NULL DEFAULT '[]',
+    quality_score REAL NOT NULL DEFAULT 100,
+    freshness_at TEXT,
+    lineage_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dataset_rows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id INTEGER NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+    row_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS research_tasks (
+CREATE TABLE IF NOT EXISTS agent_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    question TEXT NOT NULL,
-    document_ids TEXT NOT NULL DEFAULT '[]',
-    report_format TEXT NOT NULL DEFAULT 'deep',
-    status TEXT NOT NULL DEFAULT '排队中',
-    progress INTEGER NOT NULL DEFAULT 0,
-    skill_name TEXT NOT NULL DEFAULT '证据链核验',
-    report_md TEXT NOT NULL DEFAULT '',
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    title TEXT NOT NULL DEFAULT '新的数据需求',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    finished_at TEXT
+    updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS research_events (
+CREATE TABLE IF NOT EXISTS agent_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
-    event_type TEXT NOT NULL,
-    title TEXT NOT NULL,
+    session_id INTEGER NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+    content TEXT NOT NULL,
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id INTEGER,
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS research_evidence (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
-    code TEXT NOT NULL,
-    document_id INTEGER,
-    chunk_id INTEGER,
-    title TEXT NOT NULL,
-    quote TEXT NOT NULL,
-    page_no INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS research_artifacts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    content TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS agent_runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    run_type TEXT NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    token_usage INTEGER NOT NULL DEFAULT 0,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tool_call_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER REFERENCES agent_runs(id) ON DELETE CASCADE,
-    tool_name TEXT NOT NULL,
-    arguments_json TEXT NOT NULL DEFAULT '{}',
-    result_summary TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '成功',
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS model_configs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    label TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    is_default INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_documents_kb ON documents(kb_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_doc ON knowledge_chunks(document_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_kb ON knowledge_chunks(kb_id);
-CREATE INDEX IF NOT EXISTS idx_entities_kb ON entities(kb_id);
-CREATE INDEX IF NOT EXISTS idx_relations_kb ON relations(kb_id);
-CREATE INDEX IF NOT EXISTS idx_qa_sessions_user ON qa_sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_research_tasks_user ON research_tasks(user_id);
-CREATE INDEX IF NOT EXISTS idx_research_events_task ON research_events(task_id);
+CREATE INDEX IF NOT EXISTS idx_connectors_status ON connectors(status);
+CREATE INDEX IF NOT EXISTS idx_pipelines_status ON pipelines(status);
+CREATE INDEX IF NOT EXISTS idx_runs_pipeline ON pipeline_runs(pipeline_id);
+CREATE INDEX IF NOT EXISTS idx_runs_started ON pipeline_runs(started_at);
+CREATE INDEX IF NOT EXISTS idx_dataset_rows_dataset ON dataset_rows(dataset_id);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(session_id);
 """
 
 

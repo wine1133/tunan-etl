@@ -1,0 +1,5 @@
+[project]
+name = "tunan-etl-agent"
+version = "2.0.0"
+description = "Production-grade ETL-Agent data integration platform"
+requires-python = ">=3.11"

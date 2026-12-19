@@ -1,60 +1,49 @@
 import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
-import { authState, getUser } from '../lib/auth'
+import { STATIC_MODE, getToken } from '../lib/api'
+import { bootstrap, state } from '../lib/store'
 
 const routes = [
+  { path: '/', name: 'landing', component: () => import('../views/LandingView.vue'), meta: { public: true, title: '兔南 · ETL-Agent 数据集成平台' } },
+  { path: '/login', name: 'login', component: () => import('../views/LoginView.vue'), meta: { public: true, title: '登录 · 兔南' } },
   {
-    path: '/',
-    name: 'landing',
-    component: () => import('../views/Landing.vue'),
-  },
-  {
-    path: '/login',
-    name: 'login',
-    component: () => import('../views/Login.vue'),
-  },
-  {
-    path: '/front',
+    path: '/app',
     component: () => import('../components/AppShell.vue'),
     meta: { requiresLogin: true },
     children: [
-      { path: '', redirect: '/front/home' },
-      { path: 'home', name: 'workspace', component: () => import('../views/Workspace.vue'), meta: { requiresLogin: true } },
-      { path: 'graph', name: 'graph', component: () => import('../views/GraphView.vue'), meta: { requiresLogin: true } },
-      { path: 'knowledge', name: 'knowledge', component: () => import('../views/KnowledgeView.vue'), meta: { requiresLogin: true } },
-      { path: 'research', name: 'research', component: () => import('../views/ResearchView.vue'), meta: { requiresLogin: true } },
-    ],
-  },
-  {
-    path: '/manager',
-    component: () => import('../components/AppShell.vue'),
-    meta: { requiresLogin: true, requiresAdmin: true },
-    children: [
-      { path: '', redirect: '/manager/home' },
-      { path: 'home', name: 'admin', component: () => import('../views/AdminView.vue'), meta: { requiresLogin: true, requiresAdmin: true } },
+      { path: '', name: 'overview', component: () => import('../views/OverviewView.vue'), meta: { title: '总览' } },
+      { path: 'pipelines', name: 'pipelines', component: () => import('../views/PipelinesView.vue'), meta: { title: '流水线' } },
+      { path: 'studio/:id?', name: 'studio', component: () => import('../views/StudioView.vue'), meta: { title: '编排工作室' } },
+      { path: 'runs', name: 'runs', component: () => import('../views/RunsView.vue'), meta: { title: '运行观测' } },
+      { path: 'catalog', name: 'catalog', component: () => import('../views/CatalogView.vue'), meta: { title: '数据目录' } },
+      { path: 'connectors', name: 'connectors', component: () => import('../views/ConnectorsView.vue'), meta: { title: '连接器' } },
+      { path: 'agent', name: 'agent', component: () => import('../views/AgentView.vue'), meta: { title: 'ETL-Agent' } },
     ],
   },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 
 const router = createRouter({
-  history: import.meta.env.VITE_STATIC_MODE === 'true' ? createWebHashHistory() : createWebHistory(),
+  history: STATIC_MODE ? createWebHashHistory() : createWebHistory(),
   routes,
-  scrollBehavior() {
+  scrollBehavior(to, from, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (to.hash) return { el: to.hash, behavior: 'smooth' }
     return { top: 0 }
   },
 })
 
-router.beforeEach((to) => {
-  const user = authState.user?.id ? authState.user : getUser()
-  if (to.path === '/login' && user.id) {
-    return user.role === 'ADMIN' ? '/manager/home' : '/front/home'
-  }
-  if (to.meta.requiresLogin && !user.id) {
+router.beforeEach(async (to) => {
+  if (!state.ready) await bootstrap()
+  if (to.meta.requiresLogin && !STATIC_MODE && !getToken()) {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
-  if (to.meta.requiresAdmin && user.role !== 'ADMIN') {
-    return '/front/home'
+  if (to.path === '/login' && !STATIC_MODE && getToken()) {
+    return '/app'
   }
+})
+
+router.afterEach((to) => {
+  document.title = to.meta.title ? `${to.meta.title} · 兔南 TUNAN` : '兔南 TUNAN · ETL-Agent 数据集成平台'
 })
 
 export default router

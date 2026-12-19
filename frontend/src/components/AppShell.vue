@@ -1,536 +1,244 @@
+<template>
+  <div class="app-shell">
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+    <button v-if="mobileOpen" class="shell-backdrop" type="button" aria-label="关闭导航" @click="mobileOpen = false"></button>
+
+    <aside class="sidebar" :class="{ 'is-open': mobileOpen }" aria-label="工作台导航">
+      <div class="sidebar-head">
+        <TunanLogo light />
+        <button class="icon-btn sidebar-close" type="button" aria-label="关闭导航" @click="mobileOpen = false"><X :size="20" /></button>
+      </div>
+
+      <div class="workspace-switch">
+        <span class="workspace-avatar">增</span>
+        <span>
+          <strong>增长数据空间</strong>
+          <small>生产环境 · 华东</small>
+        </span>
+        <ChevronDown :size="15" aria-hidden="true" />
+      </div>
+
+      <nav class="side-nav">
+        <p class="side-label">工作空间</p>
+        <RouterLink
+          v-for="item in primaryNav" :key="item.to" :to="item.to" class="side-link"
+          :class="{ active: isActive(item), 'is-agent': item.agent }" @click="mobileOpen = false"
+        >
+          <component :is="item.icon" :size="19" :stroke-width="1.9" aria-hidden="true" />
+          <span>{{ item.label }}</span>
+          <span v-if="item.badge" class="side-badge">{{ item.badge }}</span>
+          <Sparkles v-if="item.agent" :size="13" class="side-spark" aria-hidden="true" />
+        </RouterLink>
+
+        <p class="side-label side-label-second">资源</p>
+        <RouterLink
+          v-for="item in resourceNav" :key="item.to" :to="item.to" class="side-link"
+          :class="{ active: isActive(item) }" @click="mobileOpen = false"
+        >
+          <component :is="item.icon" :size="19" :stroke-width="1.9" aria-hidden="true" />
+          <span>{{ item.label }}</span>
+          <span v-if="item.count !== undefined" class="side-count">{{ item.count }}</span>
+        </RouterLink>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <section class="quota-card" aria-label="本月用量">
+        <div class="quota-top">
+          <span><Zap :size="14" aria-hidden="true" /> 本月运行额度</span>
+          <strong>62%</strong>
+        </div>
+        <div class="quota-track"><i style="width: 62%"></i></div>
+        <p>已用 12,480 / 50,000 次<br />按当前速度可用至月底</p>
+      </section>
+
+      <div class="sidebar-user">
+        <span class="user-avatar" :style="{ background: state.user?.avatar_color || '#2038F5' }">{{ initials(state.user?.nickname || '兔') }}</span>
+        <span class="sidebar-user-copy">
+          <strong>{{ state.user?.nickname || '兔南访客' }}</strong>
+          <small>{{ state.user?.role === 'ADMIN' ? '空间管理员' : '数据团队成员' }}</small>
+        </span>
+        <button class="icon-btn light-icon" type="button" title="退出空间" aria-label="退出空间" @click="handleLogout"><LogOut :size="17" /></button>
+      </div>
+    </aside>
+
+    <div class="shell-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu" type="button" aria-label="打开导航" @click="mobileOpen = true"><Menu :size="21" /></button>
+          <nav class="breadcrumb" aria-label="面包屑">
+            <RouterLink to="/app">工作台</RouterLink>
+            <ChevronRight :size="14" aria-hidden="true" />
+            <span>{{ currentTitle }}</span>
+          </nav>
+        </div>
+
+        <div class="topbar-actions">
+          <span class="env-lozenge"><i></i>{{ state.staticMode ? 'Pages 演示版' : 'FastAPI 在线' }}</span>
+          <button class="command-trigger" type="button" aria-label="打开全局搜索" @click="openPalette">
+            <Search :size="17" aria-hidden="true" />
+            <span>搜索流水线、连接器…</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <button class="icon-btn topbar-icon" type="button" aria-label="通知" @click="toast('目前没有新的待处理通知', 'info')"><Bell :size="19" /></button>
+          <button class="topbar-avatar" type="button" aria-label="打开账户菜单" @click="userMenuOpen = !userMenuOpen">
+            <span :style="{ background: state.user?.avatar_color || '#2038F5' }">{{ initials(state.user?.nickname || '兔') }}</span>
+          </button>
+        </div>
+
+        <div v-if="userMenuOpen" class="user-menu-backdrop" @click="userMenuOpen = false"></div>
+        <div v-if="userMenuOpen" class="user-menu">
+          <div class="user-menu-head">
+            <span class="user-avatar" :style="{ background: state.user?.avatar_color || '#2038F5' }">{{ initials(state.user?.nickname || '兔') }}</span>
+            <div><strong>{{ state.user?.nickname || '兔南访客' }}</strong><small>@{{ state.user?.username || 'guest' }}</small></div>
+          </div>
+          <button v-if="state.staticMode" type="button" @click="handleReset"><RotateCcw :size="16" /> 恢复演示数据</button>
+          <button type="button" @click="go('/app/agent')"><Sparkles :size="16" /> 打开 ETL-Agent</button>
+          <button type="button" class="danger-text" @click="handleLogout"><LogOut :size="16" /> 退出当前空间</button>
+        </div>
+      </header>
+
+      <main id="main-content" class="shell-content" tabindex="-1">
+        <RouterView v-slot="{ Component }">
+          <Transition name="page" mode="out-in">
+            <component :is="Component" :key="route.path" />
+          </Transition>
+        </RouterView>
+      </main>
+    </div>
+
+    <Teleport to="body">
+      <Transition name="palette">
+        <div v-if="paletteOpen" class="palette-layer" role="dialog" aria-modal="true" aria-label="全局搜索">
+          <button class="palette-backdrop" type="button" aria-label="关闭搜索" @click="paletteOpen = false"></button>
+          <section class="command-palette">
+            <div class="palette-input-row">
+              <Search :size="20" aria-hidden="true" />
+              <input ref="paletteInput" v-model="paletteQuery" type="search" placeholder="搜索页面、流水线或动作…" aria-label="搜索内容" @keydown.esc="paletteOpen = false" />
+              <kbd>ESC</kbd>
+            </div>
+            <div class="palette-results">
+              <p class="palette-group-label">{{ paletteQuery ? '搜索结果' : '快捷操作' }}</p>
+              <button v-for="item in paletteResults" :key="item.key" type="button" class="palette-result" @click="runPaletteItem(item)">
+                <span class="palette-result-icon" :class="item.tone"><component :is="item.icon" :size="18" /></span>
+                <span class="palette-result-copy"><strong>{{ item.label }}</strong><small>{{ item.hint }}</small></span>
+                <span class="palette-enter">↵</span>
+              </button>
+              <p v-if="!paletteResults.length" class="palette-empty">没有找到匹配内容，换个关键词试试。</p>
+            </div>
+            <footer class="palette-foot">
+              <span><kbd>↑</kbd><kbd>↓</kbd> 浏览</span><span><kbd>Enter</kbd> 打开</span><span>兔南命令中心</span>
+            </footer>
+          </section>
+        </div>
+      </Transition>
+    </Teleport>
+  </div>
+</template>
+
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  Activity,
-  ArrowUpRight,
-  BookOpenText,
-  ChevronRight,
-  Gauge,
-  LibraryBig,
-  LogOut,
-  Menu,
-  MessageSquareText,
-  Microscope,
-  Network,
-  X,
+  Activity, Bell, ChevronDown, ChevronRight, Database, FilePlus2, LayoutDashboard, LogOut, Menu, PlugZap, Plus,
+  RotateCcw, Search, Sparkles, UploadCloud, Workflow, X, Zap,
 } from 'lucide-vue-next'
-import BrandMark from './BrandMark.vue'
-import { authState, clearUser, isAdmin, isLoggedIn } from '../lib/auth'
+import TunanLogo from './TunanLogo.vue'
+import { state, bootstrap, logout, resetDemo, toast } from '../lib/store'
+import { initials } from '../lib/format'
 
 const route = useRoute()
 const router = useRouter()
 const mobileOpen = ref(false)
+const userMenuOpen = ref(false)
+const paletteOpen = ref(false)
+const paletteQuery = ref('')
+const paletteInput = ref(null)
 
-const pageTitles = {
-  workspace: ['问答研究台', '让答案回到原文证据'],
-  graph: ['知识图谱', '沿实体关系继续追问'],
-  knowledge: ['资料与入库', '手册、表格与页面元素'],
-  research: ['专题研究', 'Deep Agents 持续取证'],
-  admin: ['运行总览', '观测资料、工具与 Agent'],
+const failedCount = computed(() => state.runs.filter((run) => run.status === 'failed').length)
+const primaryNav = computed(() => [
+  { label: '总览', to: '/app', icon: LayoutDashboard, exact: true },
+  { label: '流水线', to: '/app/pipelines', icon: Workflow },
+  { label: 'ETL-Agent', to: '/app/agent', icon: Sparkles, agent: true },
+  { label: '运行观测', to: '/app/runs', icon: Activity, badge: failedCount.value || '' },
+])
+const resourceNav = computed(() => [
+  { label: '连接器', to: '/app/connectors', icon: PlugZap, count: state.connectors.length },
+  { label: '数据目录', to: '/app/catalog', icon: Database, count: state.datasets.length },
+])
+const currentTitle = computed(() => route.meta.title || '工作台')
+
+function isActive(item) {
+  if (item.exact) return route.path === item.to
+  return route.path === item.to || route.path.startsWith(`${item.to}/`)
 }
 
-const currentTitle = computed(() => pageTitles[route.name] || ['研究台', 'Deep Agents GraphRAG'])
+function go(path) {
+  userMenuOpen.value = false
+  paletteOpen.value = false
+  mobileOpen.value = false
+  router.push(path)
+}
 
-const userNav = [
-  { to: '/front/home', label: '问答研究台', icon: MessageSquareText },
-  { to: '/front/graph', label: '知识图谱', icon: Network },
-  { to: '/front/knowledge', label: '资料与入库', icon: LibraryBig },
-  { to: '/front/research', label: '专题研究', icon: Microscope },
+function handleLogout() {
+  logout()
+  userMenuOpen.value = false
+  router.push('/')
+  toast('已退出当前空间', 'info')
+}
+
+function handleReset() {
+  resetDemo()
+  userMenuOpen.value = false
+  mobileOpen.value = false
+}
+
+const paletteActions = [
+  { key: 'action-new', label: '新建一条流水线', hint: '打开空白编排工作室', icon: Plus, tone: 'blue', action: () => go('/app/studio/new') },
+  { key: 'action-agent', label: '让 ETL-Agent 搭一条', hint: '用一句话生成可执行方案', icon: Sparkles, tone: 'orange', action: () => go('/app/agent') },
+  { key: 'action-upload', label: '上传 CSV 或 JSON', hint: '接入本地文件并解析字段', icon: UploadCloud, tone: 'green', action: () => go('/app/connectors?upload=1') },
+  { key: 'action-runs', label: '查看失败运行', hint: '打开运行观测并定位异常', icon: Activity, tone: 'red', action: () => go('/app/runs?status=failed') },
 ]
-
-const navItems = computed(() => {
-  if (!isAdmin.value) return userNav
-  return [{ to: '/manager/home', label: '运行总览', icon: Gauge }, ...userNav]
+const paletteResults = computed(() => {
+  const query = paletteQuery.value.trim().toLowerCase()
+  if (!query) return paletteActions
+  const navEntries = [...primaryNav.value, ...resourceNav.value].map((item, index) => ({
+    key: `nav-${index}`, label: item.label, hint: `前往${item.label}`, icon: item.icon, tone: 'blue', action: () => go(item.to),
+  }))
+  const pipelineEntries = state.pipelines.map((item) => ({
+    key: `pipeline-${item.id}`, label: item.name, hint: `${item.folder} · ${item.connector_name || '未选数据源'}`, icon: Workflow, tone: 'green', action: () => go(`/app/studio/${item.id}`),
+  }))
+  return [...paletteActions, ...navEntries, ...pipelineEntries]
+    .filter((item) => `${item.label} ${item.hint}`.toLowerCase().includes(query))
+    .slice(0, 8)
 })
 
-const roleLabel = computed(() => (isAdmin.value ? '管理员' : '研究员'))
-const initial = computed(() => (authState.user.nickname || authState.user.username || '研').slice(0, 1))
+function openPalette() {
+  paletteOpen.value = true
+  paletteQuery.value = ''
+  nextTick(() => paletteInput.value?.focus())
+}
 
-function logout() {
-  clearUser()
+function runPaletteItem(item) {
+  item.action()
+}
+
+function handleKeydown(event) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    paletteOpen.value ? (paletteOpen.value = false) : openPalette()
+  }
+  if (event.key === 'Escape' && paletteOpen.value) paletteOpen.value = false
+}
+
+watch(() => route.path, () => {
   mobileOpen.value = false
-  router.push('/')
-}
+  userMenuOpen.value = false
+})
+
+onMounted(async () => {
+  window.addEventListener('keydown', handleKeydown)
+  if (!state.ready) await bootstrap()
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 </script>
-
-<template>
-  <div class="app-shell">
-    <Transition name="overlay">
-      <button v-if="mobileOpen" class="sidebar-overlay" type="button" aria-label="关闭侧边栏" @click="mobileOpen = false"></button>
-    </Transition>
-
-    <aside class="sidebar" :class="{ open: mobileOpen }">
-      <div class="sidebar-head">
-        <RouterLink to="/" class="sidebar-brand" aria-label="返回首页">
-          <BrandMark inverse />
-        </RouterLink>
-        <button class="sidebar-close" type="button" aria-label="关闭菜单" @click="mobileOpen = false">
-          <X :size="19" />
-        </button>
-      </div>
-
-      <div class="workspace-id">
-        <div class="workspace-kicker">当前知识空间</div>
-        <div class="workspace-name">设备知识中枢</div>
-        <div class="workspace-state"><i></i> 在线 · 数据已同步</div>
-      </div>
-
-      <nav class="side-nav" aria-label="工作台导航">
-        <div class="nav-caption">{{ isAdmin ? '管理与研究' : '研究工作区' }}</div>
-        <RouterLink
-          v-for="item in navItems"
-          :key="item.to"
-          :to="item.to"
-          class="nav-link"
-          :class="{ active: route.path === item.to }"
-          @click="mobileOpen = false"
-        >
-          <component :is="item.icon" :size="17" :stroke-width="1.8" />
-          <span>{{ item.label }}</span>
-          <ChevronRight v-if="route.path === item.to" :size="14" class="nav-arrow" />
-        </RouterLink>
-      </nav>
-
-      <div class="sidebar-note">
-        <Activity :size="16" />
-        <div>
-          <strong>证据链已启用</strong>
-          <span>每条回答保留原文引用与图谱关系</span>
-        </div>
-      </div>
-
-      <div class="sidebar-foot">
-        <div class="user-chip">
-          <span class="avatar">{{ initial }}</span>
-          <div class="user-meta">
-            <strong>{{ authState.user.nickname || authState.user.username }}</strong>
-            <span>{{ roleLabel }} · {{ authState.user.username }}</span>
-          </div>
-        </div>
-        <div class="foot-actions">
-          <RouterLink to="/" class="foot-link">
-            官网
-            <ArrowUpRight :size="13" />
-          </RouterLink>
-          <button type="button" class="foot-link" @click="logout">
-            <LogOut :size="13" />
-            退出
-          </button>
-        </div>
-      </div>
-    </aside>
-
-    <div class="main-column">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="mobile-menu-button" type="button" aria-label="打开菜单" @click="mobileOpen = true">
-            <Menu :size="20" />
-          </button>
-          <div>
-            <span class="topbar-kicker">TUNAN / {{ route.path.startsWith('/manager') ? 'MANAGER' : 'RESEARCH' }}</span>
-            <h1>{{ currentTitle[0] }}</h1>
-          </div>
-        </div>
-        <div class="topbar-right">
-          <span class="topbar-subtitle">{{ currentTitle[1] }}</span>
-          <span class="live-badge"><i></i> 服务在线</span>
-        </div>
-      </header>
-
-      <main class="app-content">
-        <RouterView />
-      </main>
-    </div>
-  </div>
-</template>
-
-<style scoped>
-.app-shell {
-  min-height: 100vh;
-  background:
-    linear-gradient(90deg, rgba(184, 202, 204, 0.15) 1px, transparent 1px) 0 0 / 42px 42px,
-    linear-gradient(rgba(184, 202, 204, 0.12) 1px, transparent 1px) 0 0 / 42px 42px,
-    var(--mist);
-}
-
-.sidebar {
-  position: fixed;
-  z-index: 70;
-  inset: 0 auto 0 0;
-  width: 244px;
-  display: flex;
-  flex-direction: column;
-  padding: 0 14px 16px;
-  background: var(--ink);
-  color: #e8f0ef;
-  overflow-y: auto;
-}
-
-.sidebar::after {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto auto;
-  width: 1px;
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.sidebar-head {
-  height: 70px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.sidebar-brand {
-  display: inline-flex;
-}
-
-.sidebar-close {
-  display: none;
-  width: 36px;
-  height: 36px;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  color: #d5e4e2;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-}
-
-.workspace-id {
-  margin: 18px 4px 12px;
-  padding: 13px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.035);
-}
-
-.workspace-kicker {
-  font-size: 10px;
-  letter-spacing: 0.8px;
-  color: #86a3a5;
-}
-
-.workspace-name {
-  margin-top: 4px;
-  font-size: 14px;
-  font-weight: 650;
-  color: #f6faf9;
-}
-
-.workspace-state {
-  margin-top: 7px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 10.5px;
-  color: #98b1b2;
-}
-
-.workspace-state i,
-.live-badge i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #52c69a;
-  box-shadow: 0 0 0 3px rgba(82, 198, 154, 0.14);
-}
-
-.side-nav {
-  padding-top: 8px;
-}
-
-.nav-caption {
-  padding: 8px 10px;
-  font-size: 10px;
-  letter-spacing: 0.9px;
-  color: #6f8d90;
-}
-
-.nav-link {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-height: 43px;
-  margin-bottom: 3px;
-  padding: 0 11px;
-  border: 1px solid transparent;
-  color: #aec2c3;
-  font-size: 13.5px;
-  font-weight: 520;
-  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
-}
-
-.nav-link:hover {
-  color: #f4f8f7;
-  background: rgba(255, 255, 255, 0.055);
-}
-
-.nav-link.active {
-  color: #fff;
-  background: rgba(22, 108, 115, 0.44);
-  border-color: rgba(126, 191, 197, 0.28);
-}
-
-.nav-link.active::before {
-  content: "";
-  position: absolute;
-  left: -1px;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  background: var(--signal);
-}
-
-.nav-arrow {
-  margin-left: auto;
-  opacity: 0.7;
-}
-
-.sidebar-note {
-  display: flex;
-  gap: 10px;
-  margin: auto 4px 12px;
-  padding: 12px;
-  background: rgba(255, 255, 255, 0.035);
-  border-left: 2px solid var(--signal);
-  color: #c7d8d8;
-}
-
-.sidebar-note svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-  color: #f0a185;
-}
-
-.sidebar-note strong,
-.sidebar-note span {
-  display: block;
-}
-
-.sidebar-note strong {
-  font-size: 11.5px;
-  color: #edf5f4;
-}
-
-.sidebar-note span {
-  margin-top: 3px;
-  font-size: 10px;
-  line-height: 1.45;
-  color: #7f9c9e;
-}
-
-.sidebar-foot {
-  padding: 12px 4px 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.user-chip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.avatar {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  background: var(--signal);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 720;
-}
-
-.user-meta {
-  min-width: 0;
-}
-
-.user-meta strong,
-.user-meta span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.user-meta strong {
-  font-size: 12.5px;
-  color: #f3f8f7;
-}
-
-.user-meta span {
-  margin-top: 2px;
-  font-size: 10px;
-  color: #7f9c9e;
-}
-
-.foot-actions {
-  display: flex;
-  gap: 10px;
-  margin-top: 12px;
-}
-
-.foot-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 2px;
-  background: transparent;
-  color: #91aaac;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.foot-link:hover {
-  color: #fff;
-}
-
-.main-column {
-  margin-left: 244px;
-  min-height: 100vh;
-}
-
-.topbar {
-  position: sticky;
-  z-index: 35;
-  top: 0;
-  height: 70px;
-  padding: 0 28px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  border-bottom: 1px solid var(--line);
-  background: rgba(248, 250, 249, 0.9);
-  backdrop-filter: blur(14px);
-}
-
-.topbar-left,
-.topbar-right {
-  display: flex;
-  align-items: center;
-}
-
-.topbar-left {
-  gap: 12px;
-}
-
-.topbar-kicker {
-  display: block;
-  font-family: var(--font-display);
-  font-size: 9px;
-  font-weight: 650;
-  letter-spacing: 0.12em;
-  color: var(--muted-2);
-}
-
-.topbar h1 {
-  margin: 2px 0 0;
-  font-size: 17px;
-  line-height: 1.2;
-  font-weight: 680;
-  letter-spacing: -0.015em;
-}
-
-.topbar-right {
-  gap: 18px;
-}
-
-.topbar-subtitle {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.live-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 9px;
-  border: 1px solid #acd1c9;
-  background: #e8f4f0;
-  color: #15644f;
-  font-size: 11px;
-  font-weight: 620;
-  white-space: nowrap;
-}
-
-.mobile-menu-button {
-  display: none;
-  width: 38px;
-  height: 38px;
-  align-items: center;
-  justify-content: center;
-  background: #fff;
-  border: 1px solid var(--line);
-  cursor: pointer;
-}
-
-.app-content {
-  padding: 26px 28px 48px;
-}
-
-.sidebar-overlay {
-  display: none;
-}
-
-.overlay-enter-active,
-.overlay-leave-active {
-  transition: opacity 180ms ease;
-}
-
-.overlay-enter-from,
-.overlay-leave-to {
-  opacity: 0;
-}
-
-@media (max-width: 1020px) {
-  .sidebar {
-    transform: translateX(-100%);
-    transition: transform 200ms ease;
-    box-shadow: 24px 0 60px rgba(0, 0, 0, 0.24);
-  }
-
-  .sidebar.open {
-    transform: translateX(0);
-  }
-
-  .sidebar-close {
-    display: inline-flex;
-  }
-
-  .sidebar-overlay {
-    display: block;
-    position: fixed;
-    z-index: 65;
-    inset: 0;
-    background: rgba(8, 22, 24, 0.55);
-    border: 0;
-  }
-
-  .main-column {
-    margin-left: 0;
-  }
-
-  .mobile-menu-button {
-    display: inline-flex;
-  }
-}
-
-@media (max-width: 720px) {
-  .topbar {
-    height: 64px;
-    padding: 0 16px;
-  }
-
-  .topbar-subtitle {
-    display: none;
-  }
-
-  .app-content {
-    padding: 20px 16px 40px;
-  }
-}
-</style>

@@ -7,8 +7,9 @@ services:
     environment:
       PORT: 9090
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-      GRAPHRAG_LLM_MODEL: ${GRAPHRAG_LLM_MODEL:-deepseek-chat}
-      GRAPHRAG_SECRET_KEY: ${GRAPHRAG_SECRET_KEY:-}
+      TUNAN_LLM_MODEL: ${TUNAN_LLM_MODEL:-deepseek-chat}
+      TUNAN_LLM_BASE_URL: ${TUNAN_LLM_BASE_URL:-https://api.deepseek.com}
+      TUNAN_SECRET_KEY: ${TUNAN_SECRET_KEY:-}
     volumes:
       - ./backend/data:/app/backend/data
 

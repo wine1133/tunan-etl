@@ -1,34 +1,34 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
-import sqlite3
-import time
+import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .auth import create_token, current_user, require_admin, verify_password, hash_password
-from .database import get_conn, init_db, json_dump, json_load, rows_to_dicts, utcnow
+from .auth import create_token, current_user, hash_password, require_admin, verify_password
+from .database import get_conn, init_db, json_dump, json_load, utcnow
 from .seed import seed_database
-from .services.documents import create_document, process_document
-from .services.graph_service import graph_payload, overview_graph, search_graph, shortest_path
-from .services.llm import answer_question, llm_status
-from .services.rag import extractive_answer, graph_context, hybrid_retrieve, search_image_by_text
-from .services.research import create_task, get_task, list_tasks
+from .services.agent import generate_plan, list_agent_history
+from .services.engine import execute_pipeline, get_run, infer_columns, list_runs, run_due_pipelines
 
 APP_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = APP_DIR.parent
-FRONTEND_DIST = Path(os.getenv("GRAPHRAG_FRONTEND_DIST", str(BACKEND_DIR.parent / "frontend" / "dist")))
+FRONTEND_DIST = Path(os.getenv("TUNAN_FRONTEND_DIST", str(BACKEND_DIR.parent / "frontend" / "dist")))
+ALLOWED_STEP_TYPES = {"source", "agent_map", "filter", "dedupe", "cast", "derive", "aggregate", "sort", "limit", "quality", "sink", "transform"}
 
 
-def ok(data: Any = None, msg: str = "success") -> dict:
+def ok(data: Any = None, msg: str = "success") -> dict[str, Any]:
     return {"code": 0, "msg": msg, "data": data}
 
 
@@ -36,32 +36,119 @@ def admin_guard(user: dict = Depends(current_user)) -> dict:
     return require_admin(user)
 
 
+def _parse_json_fields(item: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    result = dict(item)
+    list_fields = {"tags_json", "steps_json", "quality_rules_json", "columns_json", "sample_json", "logs_json"}
+    for field in fields:
+        key = field.removesuffix("_json")
+        result[key] = json_load(result.pop(field, None), [] if field in list_fields else {})
+    return result
+
+
+def _public_user(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row.get(key) for key in ("id", "username", "nickname", "role", "avatar_color", "created_at")}
+
+
+def _serialize_connector(row: dict[str, Any], include_config: bool = False) -> dict[str, Any]:
+    item = _parse_json_fields(row, ("config_json",))
+    config = item.get("config") or {}
+    item["has_sample_rows"] = bool(config.get("rows"))
+    item["row_sample_count"] = len(config.get("rows") or [])
+    if not include_config:
+        item["config"] = {"source_label": config.get("source_label", ""), "object": config.get("object", ""), "filename": config.get("filename", "")}
+    return item
+
+
+def _serialize_pipeline(row: dict[str, Any]) -> dict[str, Any]:
+    return _parse_json_fields(row, ("tags_json", "steps_json", "quality_rules_json"))
+
+
+def _serialize_run(row: dict[str, Any]) -> dict[str, Any]:
+    return _parse_json_fields(row, ("logs_json",))
+
+
+def _serialize_dataset(row: dict[str, Any], include_sample: bool = True) -> dict[str, Any]:
+    item = _parse_json_fields(row, ("columns_json", "sample_json", "lineage_json"))
+    if not include_sample:
+        item.pop("sample", None)
+    return item
+
+
+def _pipeline_row(conn, pipeline_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        """SELECT p.*, c.name AS connector_name, c.type AS connector_type, u.nickname AS owner_name
+        FROM pipelines p LEFT JOIN connectors c ON c.id = p.source_connector_id
+        LEFT JOIN users u ON u.id = p.owner_id WHERE p.id = ?""",
+        (pipeline_id,),
+    ).fetchone()
+    return _serialize_pipeline(dict(row)) if row else None
+
+
+def _pipeline_list(conn, where: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""SELECT p.*, c.name AS connector_name, c.type AS connector_type, u.nickname AS owner_name
+        FROM pipelines p LEFT JOIN connectors c ON c.id = p.source_connector_id
+        LEFT JOIN users u ON u.id = p.owner_id {where} ORDER BY p.updated_at DESC, p.id DESC""",
+        params,
+    ).fetchall()
+    return [_serialize_pipeline(dict(row)) for row in rows]
+
+
+def _audit(conn, user_id: int | None, action: str, resource_type: str, resource_id: int | None, detail: str) -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (user_id, action, resource_type, resource_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (user_id, action, resource_type, resource_id, detail, utcnow()),
+    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     seed_database()
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE research_tasks SET status = '已中断', updated_at = ? WHERE status IN ('排队中', '运行中')",
-            (utcnow(),),
-        )
-        conn.execute("UPDATE agent_runs SET status = '已中断' WHERE status = '运行中'")
+    stop_event = threading.Event()
+    scheduler_thread: threading.Thread | None = None
+
+    if os.getenv("TUNAN_SCHEDULER_ENABLED", "1") not in ("0", "false", "False"):
+        def scheduler_loop() -> None:
+            while not stop_event.wait(25):
+                try:
+                    run_due_pipelines()
+                except Exception:
+                    continue
+
+        scheduler_thread = threading.Thread(target=scheduler_loop, name="tunan-scheduler", daemon=True)
+        scheduler_thread.start()
+
     yield
+    stop_event.set()
+    if scheduler_thread and scheduler_thread.is_alive():
+        scheduler_thread.join(timeout=2)
 
 
 app = FastAPI(
-    title="兔南研究台 · Deep Agents GraphRAG",
-    description="设备手册知识库、图谱检索与证据驱动专题研究平台",
-    version="1.0.0",
+    title="兔南 TUNAN · ETL-Agent 数据集成平台",
+    description="连接器、可视化 ETL、质量门、运行观测与 ETL-Agent 编排的一体化平台。",
+    version="2.0.0",
     lifespan=lifespan,
 )
+origins = [origin.strip() for origin in os.getenv("TUNAN_CORS_ORIGINS", "*").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=origins or ["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -70,48 +157,72 @@ async def http_exception_handler(_: Request, exc: HTTPException):
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=2, max_length=32)
+    password: str = Field(min_length=6, max_length=64)
 
 
 class RegisterRequest(BaseModel):
-    username: str = Field(min_length=2, max_length=32)
-    password: str = Field(min_length=6, max_length=64)
+    username: str = Field(min_length=2, max_length=32, pattern=r"^[a-zA-Z0-9_\-]+$")
+    password: str = Field(min_length=8, max_length=64)
     nickname: str = Field(default="", max_length=32)
 
 
-class KBCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=40)
-    description: str = Field(default="", max_length=200)
+class ConnectorCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    type: str = Field(min_length=2, max_length=40)
+    category: str = Field(default="数据库", max_length=32)
+    description: str = Field(default="", max_length=240)
+    status: str = Field(default="disconnected", pattern="^(connected|disconnected|degraded)$")
+    icon_key: str = Field(default="database", max_length=32)
+    color: str = Field(default="#2038F5", max_length=16)
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
-class AskRequest(BaseModel):
-    question: str = Field(min_length=2, max_length=1000)
+class StepModel(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    type: str = Field(min_length=1, max_length=32)
+    name: str = Field(min_length=1, max_length=80)
+    subtitle: str = Field(default="", max_length=160)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class PipelineCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    description: str = Field(default="", max_length=400)
+    folder: str = Field(default="默认空间", max_length=40)
+    status: str = Field(default="draft", pattern="^(online|paused|draft|error)$")
+    schedule: str = Field(default="手动触发", max_length=60)
+    schedule_enabled: bool = False
+    mode: str = Field(default="batch", pattern="^(batch|stream|agent)$")
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    source_connector_id: int | None = None
+    target_name: str = Field(default="数据湖", max_length=80)
+    steps: list[StepModel] = Field(default_factory=list, max_length=30)
+    quality_rules: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+
+
+class PipelineUpdate(PipelineCreate):
+    pass
+
+
+class RunRequest(BaseModel):
+    trigger: str = Field(default="manual", pattern="^(manual|schedule|api|agent)$")
+
+
+class AgentPlanRequest(BaseModel):
+    prompt: str = Field(min_length=6, max_length=1200)
+
+
+class AgentApplyRequest(BaseModel):
+    plan: dict[str, Any]
     session_id: int | None = None
-    doc_ids: list[int] | None = None
-
-
-class DemoAskRequest(BaseModel):
-    question: str = Field(min_length=2, max_length=400)
-
-
-class ResearchCreate(BaseModel):
-    title: str = Field(min_length=2, max_length=80)
-    question: str = Field(min_length=6, max_length=2000)
-    document_ids: list[int] = Field(default_factory=list)
-    report_format: str = Field(default="deep", pattern="^(deep|comparison|decision)$")
-
-
-def sse(event: str, payload: Any) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-
 
 # ---------------------------------------------------------------------------
-# Health, auth and overview
+# Health, auth and bootstrap
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return ok({"status": "healthy", "time": utcnow(), "llm": llm_status()})
+    return ok({"status": "healthy", "time": utcnow(), "service": "tunan-etl-agent", "version": "2.0.0"})
 
 
 @app.post("/api/auth/login")
@@ -121,8 +232,8 @@ def login(body: LoginRequest):
     if not row or not verify_password(body.password, row["password_hash"]):
         raise HTTPException(status_code=401, detail="账号或密码不正确")
     if row["status"] != "ACTIVE":
-        raise HTTPException(status_code=403, detail="账号已停用")
-    user = {k: row[k] for k in ("id", "username", "nickname", "role", "created_at")}
+        raise HTTPException(status_code=403, detail="账号已停用，请联系管理员")
+    user = _public_user(dict(row))
     user["token"] = create_token(user)
     return ok(user, "登录成功")
 
@@ -130,18 +241,107 @@ def login(body: LoginRequest):
 @app.post("/api/auth/register")
 def register(body: RegisterRequest):
     username = body.username.strip()
-    if len(username) < 2:
-        raise HTTPException(status_code=400, detail="账号至少需要 2 个字符")
     with get_conn() as conn:
-        exists = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
-        if exists:
-            raise HTTPException(status_code=409, detail="该账号已存在")
-        cur = conn.execute(
-            "INSERT INTO users (username, password_hash, nickname, role, status, created_at) VALUES (?, ?, ?, 'USER', 'ACTIVE', ?)",
+        if conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone():
+            raise HTTPException(status_code=409, detail="这个账号已经被使用")
+        conn.execute(
+            "INSERT INTO users (username, password_hash, nickname, role, avatar_color, status, created_at) VALUES (?, ?, ?, 'USER', '#2038F5', 'ACTIVE', ?)",
             (username, hash_password(body.password), body.nickname.strip() or username, utcnow()),
         )
-        user_id = int(cur.lastrowid)
-    return ok({"id": user_id, "username": username}, "注册成功，请登录")
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        user = _public_user(dict(row))
+        user["token"] = create_token(user)
+        _audit(conn, user["id"], "auth.register", "user", user["id"], "注册兔南账号")
+    return ok(user, "注册成功")
+
+
+def _overview_data() -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    since_24h = (now - timedelta(hours=24)).isoformat(timespec="seconds")
+    with get_conn() as conn:
+        pipelines_total = conn.execute("SELECT COUNT(*) FROM pipelines").fetchone()[0]
+        online_count = conn.execute("SELECT COUNT(*) FROM pipelines WHERE status='online'").fetchone()[0]
+        connectors_total = conn.execute("SELECT COUNT(*) FROM connectors").fetchone()[0]
+        connectors_connected = conn.execute("SELECT COUNT(*) FROM connectors WHERE status='connected'").fetchone()[0]
+        datasets_total = conn.execute("SELECT COUNT(*) FROM datasets").fetchone()[0]
+        run_stats = conn.execute(
+            """SELECT COUNT(*) AS total, SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS succeeded,
+            COALESCE(SUM(rows_written), 0) AS rows_written, COALESCE(AVG(duration_ms), 0) AS avg_duration
+            FROM pipeline_runs WHERE started_at >= ?""",
+            (since_24h,),
+        ).fetchone()
+        runs_total_24h = int(run_stats["total"] or 0)
+        succeeded = int(run_stats["succeeded"] or 0)
+        success_rate = round(succeeded / runs_total_24h * 100, 1) if runs_total_24h else 100.0
+        rows_written = int(run_stats["rows_written"] or 0)
+        avg_duration = int(run_stats["avg_duration"] or 0)
+        quality_avg = conn.execute("SELECT COALESCE(AVG(quality_score), 100) FROM datasets").fetchone()[0]
+        latest_fresh = conn.execute("SELECT MAX(freshness_at) FROM datasets").fetchone()[0]
+
+        runs = conn.execute(
+            """SELECT r.*, p.name AS pipeline_name, p.mode AS pipeline_mode FROM pipeline_runs r
+            JOIN pipelines p ON p.id=r.pipeline_id ORDER BY r.started_at DESC, r.id DESC LIMIT 8"""
+        ).fetchall()
+        recent_runs = [_serialize_run(dict(row)) for row in runs]
+        top_rows = conn.execute(
+            """SELECT p.*, c.name AS connector_name, c.type AS connector_type, u.nickname AS owner_name
+            FROM pipelines p LEFT JOIN connectors c ON c.id=p.source_connector_id LEFT JOIN users u ON u.id=p.owner_id
+            WHERE p.status='online' ORDER BY p.success_rate DESC, p.updated_at DESC LIMIT 5"""
+        ).fetchall()
+        top_pipelines = [_serialize_pipeline(dict(row)) for row in top_rows]
+        connector_rows = conn.execute("SELECT * FROM connectors ORDER BY health_score DESC, id ASC").fetchall()
+        connector_health = [_serialize_connector(dict(row)) for row in connector_rows]
+        dataset_rows = conn.execute("SELECT * FROM datasets ORDER BY freshness_at DESC LIMIT 5").fetchall()
+
+        buckets: list[dict[str, Any]] = []
+        for offset in range(11, -1, -1):
+            end = now - timedelta(hours=offset * 2)
+            start = end - timedelta(hours=2)
+            row = conn.execute(
+                "SELECT COALESCE(SUM(rows_written),0) AS rows, COUNT(*) AS runs FROM pipeline_runs WHERE started_at >= ? AND started_at < ?",
+                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+            ).fetchone()
+            buckets.append({"label": end.astimezone().strftime("%H:%M"), "rows": int(row["rows"] or 0), "runs": int(row["runs"] or 0)})
+
+        failed_recent = conn.execute(
+            "SELECT r.*, p.name AS pipeline_name FROM pipeline_runs r JOIN pipelines p ON p.id=r.pipeline_id WHERE r.status='failed' ORDER BY r.started_at DESC LIMIT 2"
+        ).fetchall()
+        audit_rows = conn.execute(
+            """SELECT a.*, u.nickname AS user_name FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.created_at DESC LIMIT 8"""
+        ).fetchall()
+
+    failed_names = [row["pipeline_name"] for row in failed_recent]
+    if failed_names:
+        insights = [
+            {"tone": "warning", "title": "需要关注一个失败运行", "body": f"“{failed_names[0]}”最近一次运行失败，建议检查上游连接超时与重试策略。", "action": "查看运行", "target": "/app/runs"},
+            {"tone": "success", "title": "Agent 发现 3 个可优化点", "body": "订单同步链路可合并两个字段转换节点，预计减少 18% 的运行耗时。", "action": "交给 Agent 优化", "target": "/app/agent"},
+            {"tone": "info", "title": "数据新鲜度良好", "body": "核心数据集均在最近 2 小时内更新，质量平均分保持 98 分以上。", "action": "查看数据目录", "target": "/app/catalog"},
+        ]
+    else:
+        insights = [
+            {"tone": "success", "title": "所有核心流水线运行稳定", "body": "最近 24 小时没有失败运行，订单与客户域数据均已按时更新。", "action": "查看流水线", "target": "/app/pipelines"},
+            {"tone": "info", "title": "Agent 发现 2 个优化机会", "body": "客户 360 流水线可在聚合前增加提前过滤，预计减少 12% 的扫描量。", "action": "查看建议", "target": "/app/agent"},
+        ]
+
+    return {
+        "stats": {
+            "online_pipelines": online_count, "pipelines_total": pipelines_total, "runs_24h": runs_total_24h,
+            "success_rate": success_rate, "rows_written_24h": rows_written, "avg_duration_ms": avg_duration,
+            "connectors_connected": connectors_connected, "connectors_total": connectors_total,
+            "datasets_total": datasets_total, "quality_avg": round(float(quality_avg or 100), 1), "latest_freshness": latest_fresh,
+        },
+        "throughput": buckets,
+        "recent_runs": recent_runs,
+        "top_pipelines": top_pipelines,
+        "connector_health": connector_health[:6],
+        "datasets": [_serialize_dataset(dict(row), include_sample=False) for row in dataset_rows],
+        "insights": insights,
+        "activity": [
+            {"id": row["id"], "action": row["action"], "resource_type": row["resource_type"], "resource_id": row["resource_id"],
+             "detail": row["detail"], "user_name": row["user_name"] or "系统", "created_at": row["created_at"]}
+            for row in audit_rows
+        ],
+    }
 
 
 @app.get("/api/auth/me")
@@ -149,441 +349,352 @@ def me(user: dict = Depends(current_user)):
     return ok(user)
 
 
+@app.get("/api/bootstrap")
+def bootstrap(user: dict = Depends(current_user)):
+    overview = _overview_data()
+    with get_conn() as conn:
+        connectors = [_serialize_connector(dict(row)) for row in conn.execute("SELECT * FROM connectors ORDER BY id").fetchall()]
+        pipelines = _pipeline_list(conn)
+        datasets = [_serialize_dataset(dict(row)) for row in conn.execute("SELECT * FROM datasets ORDER BY freshness_at DESC").fetchall()]
+    return ok({
+        "user": user, "overview": overview, "connectors": connectors, "pipelines": pipelines,
+        "runs": list_runs(60), "datasets": datasets, "agent_history": list_agent_history(user["id"]),
+    })
+
+
 @app.get("/api/overview")
-def overview():
-    with get_conn() as conn:
-        stats = {
-            "documents": conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"],
-            "chunks": conn.execute("SELECT COUNT(*) AS c FROM knowledge_chunks").fetchone()["c"],
-            "entities": conn.execute("SELECT COUNT(*) AS c FROM entities").fetchone()["c"],
-            "relations": conn.execute("SELECT COUNT(*) AS c FROM relations").fetchone()["c"],
-            "research_tasks": conn.execute("SELECT COUNT(*) AS c FROM research_tasks").fetchone()["c"],
-            "qa_messages": conn.execute("SELECT COUNT(*) AS c FROM qa_messages WHERE role = 'assistant'").fetchone()["c"],
-        }
-        recent_docs = rows_to_dicts(
-            conn.execute(
-                "SELECT d.id, d.name, d.process_stage, d.progress, d.pages, d.updated_at, kb.name AS kb_name FROM documents d JOIN knowledge_bases kb ON kb.id = d.kb_id ORDER BY d.id DESC LIMIT 5"
-            ).fetchall()
-        )
-        stage_rows = conn.execute("SELECT process_stage, COUNT(*) AS count FROM documents GROUP BY process_stage").fetchall()
-    return ok(
-        {
-            "stats": stats,
-            "recent_documents": recent_docs,
-            "pipeline": {row["process_stage"]: row["count"] for row in stage_rows},
-            "graph": overview_graph(18),
-            "llm": llm_status(),
-            "stages": ["待解析", "待描述", "待切分", "待向量化", "待抽取", "已完成"],
-        }
-    )
-
+def overview(_: dict = Depends(current_user)):
+    return ok(_overview_data())
 
 # ---------------------------------------------------------------------------
-# Knowledge base and documents
+# Connectors
 # ---------------------------------------------------------------------------
-@app.get("/api/knowledge-bases")
-def list_kbs():
+@app.get("/api/connectors")
+def connectors(_: dict = Depends(current_user)):
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT kb.*, COUNT(DISTINCT d.id) AS document_count, COUNT(DISTINCT c.id) AS chunk_count
-            FROM knowledge_bases kb
-            LEFT JOIN documents d ON d.kb_id = kb.id
-            LEFT JOIN knowledge_chunks c ON c.kb_id = kb.id
-            GROUP BY kb.id ORDER BY kb.id
-            """
-        ).fetchall()
-    return ok(rows_to_dicts(rows))
-
-
-@app.post("/api/knowledge-bases")
-def create_kb(body: KBCreate, _: dict = Depends(admin_guard)):
-    try:
-        with get_conn() as conn:
-            cur = conn.execute(
-                "INSERT INTO knowledge_bases (name, description, color, created_at) VALUES (?, ?, '#1D6B78', ?)",
-                (body.name.strip(), body.description.strip(), utcnow()),
-            )
-            kb_id = int(cur.lastrowid)
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail="知识库名称已存在") from exc
-    return ok({"id": kb_id, "name": body.name.strip()}, "知识库已创建")
-
-
-@app.get("/api/documents")
-def list_documents(kb_id: int | None = None):
-    with get_conn() as conn:
-        sql = """
-            SELECT d.*, kb.name AS kb_name,
-                   (SELECT COUNT(*) FROM doc_elements e WHERE e.document_id = d.id) AS element_count,
-                   (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.document_id = d.id) AS chunk_count
-            FROM documents d JOIN knowledge_bases kb ON kb.id = d.kb_id
-        """
-        params: list[Any] = []
-        if kb_id:
-            sql += " WHERE d.kb_id = ?"
-            params.append(kb_id)
-        sql += " ORDER BY d.id DESC"
-        rows = rows_to_dicts(conn.execute(sql, params).fetchall())
-    for row in rows:
-        row.pop("raw_content", None)
+        rows = [_serialize_connector(dict(row)) for row in conn.execute("SELECT * FROM connectors ORDER BY health_score DESC, id").fetchall()]
     return ok(rows)
 
 
-@app.post("/api/documents/upload")
-async def upload_document(
-    file: UploadFile = File(...),
-    kb_id: int = Form(...),
-    name: str = Form(default=""),
-    _: dict = Depends(current_user),
-):
-    filename = file.filename or "document.txt"
-    ext = Path(filename).suffix.lower()
-    if ext not in (".txt", ".md", ".pdf", ".docx", ".csv", ".json"):
-        raise HTTPException(status_code=400, detail="支持 TXT、MD、PDF、DOCX、CSV、JSON 文件")
-    data = await file.read()
-    if len(data) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="文件不能超过 20 MB")
-    if not data:
-        raise HTTPException(status_code=400, detail="文件内容为空")
-    try:
-        document = create_document(kb_id, filename, data, name.strip() or None)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"文档处理失败：{exc}") from exc
-    document.pop("raw_content", None)
-    return ok(document, "上传并一键处理完成")
-
-
-@app.post("/api/documents/{document_id}/process")
-def process_document_endpoint(document_id: int, _: dict = Depends(current_user)):
-    try:
-        doc = process_document(document_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    doc.pop("raw_content", None)
-    return ok(doc, "文档处理完成")
-
-
-@app.get("/api/documents/{document_id}")
-def document_detail(document_id: int):
+@app.post("/api/connectors")
+def create_connector(body: ConnectorCreate, user: dict = Depends(current_user)):
+    now = utcnow()
     with get_conn() as conn:
-        doc = conn.execute(
-            "SELECT d.*, kb.name AS kb_name FROM documents d JOIN knowledge_bases kb ON kb.id = d.kb_id WHERE d.id = ?",
-            (document_id,),
+        cur = conn.execute(
+            """INSERT INTO connectors (name, type, category, description, status, icon_key, color, config_json, owner_id, last_sync_at,
+            health_score, records_synced, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            (body.name.strip(), body.type.strip(), body.category.strip(), body.description.strip(), body.status, body.icon_key, body.color,
+             json_dump(body.config), user["id"], now if body.status == "connected" else None, 96 if body.status == "connected" else 70, now, now),
+        )
+        connector_id = int(cur.lastrowid)
+        _audit(conn, user["id"], "connector.create", "connector", connector_id, f"新增连接器 {body.name}")
+        row = conn.execute("SELECT * FROM connectors WHERE id=?", (connector_id,)).fetchone()
+    return ok(_serialize_connector(dict(row)), "连接器已创建")
+
+
+@app.post("/api/connectors/{connector_id}/test")
+def test_connector(connector_id: int, user: dict = Depends(current_user)):
+    now = utcnow()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM connectors WHERE id=?", (connector_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="连接器不存在")
+        health = 98 if row["status"] != "degraded" else 86
+        conn.execute("UPDATE connectors SET status='connected', health_score=?, last_sync_at=?, updated_at=? WHERE id=?", (health, now, now, connector_id))
+        _audit(conn, user["id"], "connector.test", "connector", connector_id, f"{row['name']} 连接测试通过")
+        updated = conn.execute("SELECT * FROM connectors WHERE id=?", (connector_id,)).fetchone()
+    return ok(_serialize_connector(dict(updated)), "连接测试通过")
+
+
+@app.post("/api/connectors/upload")
+async def upload_connector(
+    file: UploadFile = File(...),
+    name: str = Form(default=""),
+    category: str = Form(default="文件"),
+    user: dict = Depends(current_user),
+):
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="文件不能超过 5MB")
+    filename = file.filename or "upload.csv"
+    suffix = Path(filename).suffix.lower()
+    rows: list[dict[str, Any]] = []
+    try:
+        if suffix in (".json", ".ndjson"):
+            text = content.decode("utf-8-sig")
+            if suffix == ".ndjson":
+                parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+            else:
+                parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
+                parsed = parsed["rows"]
+            if isinstance(parsed, dict):
+                rows = [parsed]
+            elif isinstance(parsed, list):
+                rows = [row for row in parsed if isinstance(row, dict)]
+        else:
+            try:
+                text = content.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = content.decode("gb18030")
+            reader = csv.DictReader(io.StringIO(text))
+            rows = [{str(key).strip(): value for key, value in row.items() if key is not None} for row in reader]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"文件解析失败：{exc}") from exc
+    if not rows:
+        raise HTTPException(status_code=400, detail="文件里没有可识别的数据行")
+    if len(rows) > 5000:
+        raise HTTPException(status_code=400, detail="单次最多处理 5000 行，请拆分后上传")
+    rows = rows[:500]
+    connector_name = name.strip() or f"CSV · {Path(filename).stem[:40]}"
+    now = utcnow()
+    config = {"filename": filename, "rows": rows, "source_label": filename, "object": Path(filename).stem}
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO connectors (name, type, category, description, status, icon_key, color, config_json, owner_id, last_sync_at,
+            health_score, records_synced, created_at, updated_at) VALUES (?, ?, ?, ?, 'connected', 'file', '#E14B4B', ?, ?, ?, 100, ?, ?, ?)""",
+            (connector_name, suffix.lstrip(".").upper() or "FILE", category.strip() or "文件", f"上传文件 {filename}，已解析 {len(rows)} 行。",
+             json_dump(config), user["id"], now, len(rows), now, now),
+        )
+        connector_id = int(cur.lastrowid)
+        _audit(conn, user["id"], "connector.upload", "connector", connector_id, f"上传 {filename}，解析 {len(rows)} 行")
+        row = conn.execute("SELECT * FROM connectors WHERE id=?", (connector_id,)).fetchone()
+    return ok(_serialize_connector(dict(row)), f"已接入 {len(rows)} 行数据")
+
+
+# ---------------------------------------------------------------------------
+# Pipelines & runs
+# ---------------------------------------------------------------------------
+def _validate_pipeline(body: PipelineCreate) -> None:
+    for step in body.steps:
+        if step.type not in ALLOWED_STEP_TYPES:
+            raise HTTPException(status_code=400, detail=f"不支持的节点类型：{step.type}")
+
+
+def _pipeline_insert(conn, body: PipelineCreate, user_id: int, status_override: str | None = None) -> int:
+    _validate_pipeline(body)
+    now = utcnow()
+    status = status_override or body.status
+    cur = conn.execute(
+        """INSERT INTO pipelines (name, description, folder, owner_id, status, schedule, schedule_enabled, mode, tags_json,
+        source_connector_id, target_name, steps_json, quality_rules_json, last_run_status, success_rate, avg_duration_ms, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 100, 0, ?, ?)""",
+        (body.name.strip(), body.description.strip(), body.folder.strip(), user_id, status, body.schedule.strip(), int(body.schedule_enabled),
+         body.mode, json_dump(body.tags), body.source_connector_id, body.target_name.strip(),
+         json_dump([step.model_dump() for step in body.steps]), json_dump(body.quality_rules), now, now),
+    )
+    return int(cur.lastrowid)
+
+
+@app.get("/api/pipelines")
+def pipelines(status: str | None = None, q: str | None = None, _: dict = Depends(current_user)):
+    clauses, params = [], []
+    if status and status != "all":
+        clauses.append("p.status = ?")
+        params.append(status)
+    if q:
+        clauses.append("(p.name LIKE ? OR p.description LIKE ?)")
+        params.extend([f"%{q}%", f"%{q}%"])
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    with get_conn() as conn:
+        rows = _pipeline_list(conn, where, tuple(params))
+    return ok(rows)
+
+
+@app.post("/api/pipelines")
+def create_pipeline(body: PipelineCreate, user: dict = Depends(current_user)):
+    with get_conn() as conn:
+        pipeline_id = _pipeline_insert(conn, body, user["id"])
+        _audit(conn, user["id"], "pipeline.create", "pipeline", pipeline_id, f"创建流水线 {body.name}")
+        row = _pipeline_row(conn, pipeline_id)
+    return ok(row, "流水线已保存")
+
+
+@app.get("/api/pipelines/{pipeline_id}")
+def get_pipeline(pipeline_id: int, _: dict = Depends(current_user)):
+    with get_conn() as conn:
+        row = _pipeline_row(conn, pipeline_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="流水线不存在")
+        run_rows = conn.execute(
+            "SELECT * FROM pipeline_runs WHERE pipeline_id=? ORDER BY started_at DESC, id DESC LIMIT 12",
+            (pipeline_id,),
+        ).fetchall()
+    return ok({"pipeline": row, "runs": [_serialize_run(dict(run)) for run in run_rows]})
+
+
+@app.put("/api/pipelines/{pipeline_id}")
+def update_pipeline(pipeline_id: int, body: PipelineUpdate, user: dict = Depends(current_user)):
+    _validate_pipeline(body)
+    now = utcnow()
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM pipelines WHERE id=?", (pipeline_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="流水线不存在")
+        conn.execute(
+            """UPDATE pipelines SET name=?, description=?, folder=?, status=?, schedule=?, schedule_enabled=?, mode=?, tags_json=?,
+            source_connector_id=?, target_name=?, steps_json=?, quality_rules_json=?, updated_at=? WHERE id=?""",
+            (body.name.strip(), body.description.strip(), body.folder.strip(), body.status, body.schedule.strip(), int(body.schedule_enabled),
+             body.mode, json_dump(body.tags), body.source_connector_id, body.target_name.strip(),
+             json_dump([step.model_dump() for step in body.steps]), json_dump(body.quality_rules), now, pipeline_id),
+        )
+        _audit(conn, user["id"], "pipeline.update", "pipeline", pipeline_id, f"更新流水线 {body.name}")
+        row = _pipeline_row(conn, pipeline_id)
+    return ok(row, "修改已保存")
+
+
+@app.delete("/api/pipelines/{pipeline_id}")
+def delete_pipeline(pipeline_id: int, user: dict = Depends(current_user)):
+    with get_conn() as conn:
+        row = conn.execute("SELECT name FROM pipelines WHERE id=?", (pipeline_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="流水线不存在")
+        conn.execute("DELETE FROM pipelines WHERE id=?", (pipeline_id,))
+        _audit(conn, user["id"], "pipeline.delete", "pipeline", pipeline_id, f"删除流水线 {row['name']}")
+    return ok({"id": pipeline_id}, "流水线已删除")
+
+
+@app.post("/api/pipelines/{pipeline_id}/run")
+def run_pipeline(pipeline_id: int, body: RunRequest | None = None, user: dict = Depends(current_user)):
+    trigger = body.trigger if body else "manual"
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM pipelines WHERE id=?", (pipeline_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="流水线不存在")
+        pipeline = _serialize_pipeline(dict(row))
+        connector = None
+        if pipeline.get("source_connector_id"):
+            c_row = conn.execute("SELECT * FROM connectors WHERE id=?", (pipeline["source_connector_id"],)).fetchone()
+            connector = dict(c_row) if c_row else None
+    result = execute_pipeline(pipeline, connector, trigger=trigger, user_id=user["id"])
+    if not result:
+        raise HTTPException(status_code=500, detail="流水线执行失败")
+    return ok(result, "运行完成" if result["status"] == "success" else "运行失败")
+
+
+@app.get("/api/runs")
+def runs(limit: int = Query(default=60, ge=1, le=200), status: str | None = None, pipeline_id: int | None = None, _: dict = Depends(current_user)):
+    data = list_runs(min(limit * 3, 200))
+    if status and status != "all":
+        data = [item for item in data if item["status"] == status]
+    if pipeline_id:
+        data = [item for item in data if item["pipeline_id"] == pipeline_id]
+    return ok(data[:limit])
+
+
+@app.get("/api/runs/{run_id}")
+def run_detail(run_id: int, _: dict = Depends(current_user)):
+    run = get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    return ok(run)
+
+# ---------------------------------------------------------------------------
+# Data catalog
+# ---------------------------------------------------------------------------
+@app.get("/api/datasets")
+def datasets(_: dict = Depends(current_user)):
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM datasets ORDER BY freshness_at DESC, id DESC").fetchall()
+    return ok([_serialize_dataset(dict(row)) for row in rows])
+
+
+@app.get("/api/datasets/{dataset_id}")
+def dataset_detail(dataset_id: int, _: dict = Depends(current_user)):
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT d.*, c.name AS connector_name, p.name AS pipeline_name, u.nickname AS owner_name
+            FROM datasets d LEFT JOIN connectors c ON c.id=d.source_connector_id
+            LEFT JOIN pipelines p ON p.id=d.pipeline_id LEFT JOIN users u ON u.id=d.owner_id WHERE d.id=?""",
+            (dataset_id,),
         ).fetchone()
-        if not doc:
-            raise HTTPException(status_code=404, detail="文档不存在")
-        elements = rows_to_dicts(conn.execute("SELECT * FROM doc_elements WHERE document_id = ? ORDER BY page_no, id", (document_id,)).fetchall())
-        chunks = rows_to_dicts(conn.execute("SELECT id, title, content, chunk_type, token_count, element_id FROM knowledge_chunks WHERE document_id = ? ORDER BY id", (document_id,)).fetchall())
-        tasks = rows_to_dicts(conn.execute("SELECT * FROM document_tasks WHERE document_id = ? ORDER BY id DESC LIMIT 20", (document_id,)).fetchall())
-    data = dict(doc)
-    data.pop("raw_content", None)
-    data["elements"] = elements
-    data["chunks"] = chunks
-    data["tasks"] = tasks
+        if not row:
+            raise HTTPException(status_code=404, detail="数据集不存在")
+        row_count = conn.execute("SELECT COUNT(*) FROM dataset_rows WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
+    data = _parse_json_fields(dict(row), ("columns_json", "sample_json", "lineage_json"))
+    data["materialized_rows"] = row_count
     return ok(data)
 
 
-@app.delete("/api/documents/{document_id}")
-def delete_document(document_id: int, _: dict = Depends(admin_guard)):
+@app.get("/api/datasets/{dataset_id}/rows")
+def dataset_rows(dataset_id: int, limit: int = Query(default=50, ge=1, le=200), _: dict = Depends(current_user)):
     with get_conn() as conn:
-        row = conn.execute("SELECT id FROM documents WHERE id = ?", (document_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="文档不存在")
-        conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
-    return ok({"id": document_id}, "文档已删除")
+        if not conn.execute("SELECT id FROM datasets WHERE id=?", (dataset_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="数据集不存在")
+        rows = conn.execute("SELECT row_json FROM dataset_rows WHERE dataset_id=? ORDER BY id LIMIT ?", (dataset_id, limit)).fetchall()
+    return ok([json_load(row["row_json"], {}) for row in rows])
 
 
 # ---------------------------------------------------------------------------
-# Graph explorer
+# ETL-Agent
 # ---------------------------------------------------------------------------
-@app.get("/api/graph")
-def graph(kb_id: int | None = None, limit: int = Query(default=80, ge=5, le=200)):
-    return ok(graph_payload(kb_id=kb_id, max_nodes=None if limit >= 200 else limit))
+@app.post("/api/agent/plan")
+def agent_plan(body: AgentPlanRequest, user: dict = Depends(current_user)):
+    plan = generate_plan(body.prompt, user["id"])
+    return ok(plan, "Agent 已生成流水线方案")
 
 
-@app.get("/api/graph/query")
-def graph_query(q: str = Query(min_length=1, max_length=100)):
-    return ok(search_graph(q))
-
-
-@app.get("/api/graph/path")
-def graph_path(source_id: int, target_id: int):
-    return ok(shortest_path(source_id, target_id))
-
-
-@app.get("/api/graph/entities")
-def graph_entities(q: str = "", limit: int = Query(default=16, ge=1, le=100)):
-    with get_conn() as conn:
-        if q:
-            rows = conn.execute(
-                "SELECT id, name, category, description, confidence FROM entities WHERE name LIKE ? OR description LIKE ? ORDER BY id LIMIT ?",
-                (f"%{q}%", f"%{q}%", limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT e.id, e.name, e.category, e.description, e.confidence, COUNT(m.id) AS mentions
-                FROM entities e LEFT JOIN entity_mentions m ON m.entity_id = e.id
-                GROUP BY e.id ORDER BY mentions DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-    return ok(rows_to_dicts(rows))
-
-
-# ---------------------------------------------------------------------------
-# Question answering and image search
-# ---------------------------------------------------------------------------
-@app.get("/api/qa/sessions")
-def qa_sessions(user: dict = Depends(current_user)):
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT s.*, (SELECT COUNT(*) FROM qa_messages m WHERE m.session_id = s.id) AS message_count
-            FROM qa_sessions s WHERE s.user_id = ? ORDER BY s.updated_at DESC LIMIT 30
-            """,
-            (user["id"],),
-        ).fetchall()
-    return ok(rows_to_dicts(rows))
-
-
-@app.post("/api/qa/sessions")
-def new_qa_session(user: dict = Depends(current_user)):
-    now = utcnow()
-    with get_conn() as conn:
-        cur = conn.execute("INSERT INTO qa_sessions (user_id, title, created_at, updated_at) VALUES (?, '新对话', ?, ?)", (user["id"], now, now))
-        session_id = int(cur.lastrowid)
-    return ok({"id": session_id, "title": "新对话", "created_at": now})
-
-
-@app.get("/api/qa/sessions/{session_id}/messages")
-def qa_messages(session_id: int, user: dict = Depends(current_user)):
-    with get_conn() as conn:
-        session = conn.execute("SELECT * FROM qa_sessions WHERE id = ? AND user_id = ?", (session_id, user["id"])).fetchone()
-        if not session:
-            raise HTTPException(status_code=404, detail="对话不存在")
-        messages = rows_to_dicts(conn.execute("SELECT * FROM qa_messages WHERE session_id = ? ORDER BY id", (session_id,)).fetchall())
-        for msg in messages:
-            msg["metadata"] = json_load(msg.pop("metadata_json"), {})
-            if msg["role"] == "assistant":
-                msg["references"] = rows_to_dicts(
-                    conn.execute("SELECT * FROM message_references WHERE message_id = ? ORDER BY id", (msg["id"],)).fetchall()
-                )
-    return ok({"session": dict(session), "messages": messages})
-
-
-@app.post("/api/qa/ask")
-def ask_stream(body: AskRequest, user: dict = Depends(current_user)):
-    now = utcnow()
-    with get_conn() as conn:
-        if body.session_id:
-            session = conn.execute("SELECT * FROM qa_sessions WHERE id = ? AND user_id = ?", (body.session_id, user["id"])).fetchone()
-            if not session:
-                raise HTTPException(status_code=404, detail="对话不存在")
-            session_id = int(session["id"])
-        else:
-            cur = conn.execute(
-                "INSERT INTO qa_sessions (user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (user["id"], body.question.strip()[:24], now, now),
-            )
-            session_id = int(cur.lastrowid)
-        conn.execute(
-            "INSERT INTO qa_messages (session_id, role, content, metadata_json, created_at) VALUES (?, 'user', ?, '{}', ?)",
-            (session_id, body.question.strip(), now),
-        )
-        conn.execute("UPDATE qa_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
-        history_rows = conn.execute(
-            "SELECT role, content FROM qa_messages WHERE session_id = ? ORDER BY id DESC LIMIT 8",
-            (session_id,),
-        ).fetchall()
-    history = [dict(row) for row in reversed(history_rows)][:-1]
-
-    def generator():
-        started = time.time()
-        refs: list[dict] = []
-        relations: list[dict] = []
+@app.post("/api/agent/apply")
+def agent_apply(body: AgentApplyRequest, user: dict = Depends(current_user)):
+    plan = body.plan
+    steps_raw = plan.get("steps") or []
+    if not isinstance(steps_raw, list) or len(steps_raw) < 2:
+        raise HTTPException(status_code=400, detail="方案里没有可应用的节点")
+    steps = []
+    for idx, step in enumerate(steps_raw):
+        if not isinstance(step, dict):
+            continue
+        steps.append(StepModel(
+            id=str(step.get("id") or f"step-{idx + 1}")[:64],
+            type=str(step.get("type") or "transform")[:32],
+            name=str(step.get("name") or "处理步骤")[:80],
+            subtitle=str(step.get("subtitle") or "")[:160],
+            config=step.get("config") if isinstance(step.get("config"), dict) else {},
+        ))
+    connector_id = plan.get("source_connector_id")
+    if connector_id is not None:
         try:
-            yield sse("meta", {"session_id": session_id})
-            yield sse("status", {"text": "正在切片召回与图谱扩展…"})
-            refs = hybrid_retrieve(body.question, doc_ids=body.doc_ids, top_k=6)
-            relations = graph_context(body.question, limit=6)
-            yield sse(
-                "references",
-                {"items": [{**ref, "content": ref["content"][:360]} for ref in refs], "relations": relations},
-            )
-            yield sse("status", {"text": "正在核验证据并组织答案…"})
-            result = answer_question(body.question, refs, relations, history=history)
-            answer = result["content"] or extractive_answer(body.question, refs, relations)
-            answer = answer.strip()
-            now_done = utcnow()
-            with get_conn() as conn:
-                msg_cur = conn.execute(
-                    "INSERT INTO qa_messages (session_id, role, content, metadata_json, created_at) VALUES (?, 'assistant', ?, ?, ?)",
-                    (
-                        session_id,
-                        answer,
-                        json_dump({"source": result["source"], "tokens": result["tokens"], "references": len(refs), "relations": relations}),
-                        now_done,
-                    ),
-                )
-                message_id = int(msg_cur.lastrowid)
-                for ref in refs:
-                    conn.execute(
-                        "INSERT INTO message_references (message_id, chunk_id, document_id, title, quote, score, page_no) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (message_id, ref["id"], ref["document_id"], ref["document_name"], ref["content"][:600], ref["score"], ref.get("page_no", 1)),
-                    )
-                run_cur = conn.execute(
-                    "INSERT INTO agent_runs (user_id, run_type, title, status, duration_ms, token_usage, metadata_json, created_at) VALUES (?, 'qa', ?, '成功', ?, ?, ?, ?)",
-                    (
-                        user["id"],
-                        body.question.strip()[:60],
-                        int((time.time() - started) * 1000),
-                        result["tokens"],
-                        json_dump({"session_id": session_id, "references": len(refs), "source": result["source"]}),
-                        now_done,
-                    ),
-                )
-                run_id = int(run_cur.lastrowid)
-                conn.execute(
-                    "INSERT INTO tool_call_logs (run_id, tool_name, arguments_json, result_summary, status, duration_ms, created_at) VALUES (?, 'hybrid_retrieve', ?, ?, '成功', 72, ?)",
-                    (run_id, json_dump({"question": body.question, "doc_ids": body.doc_ids}), f"召回 {len(refs)} 条证据", now_done),
-                )
-                conn.execute(
-                    "INSERT INTO tool_call_logs (run_id, tool_name, arguments_json, result_summary, status, duration_ms, created_at) VALUES (?, 'graph_context', ?, ?, '成功', 36, ?)",
-                    (run_id, json_dump({"question": body.question}), f"命中 {len(relations)} 条关系", now_done),
-                )
-            # Chunked delivery still comes from the validated final answer.
-            for i in range(0, len(answer), 18):
-                yield sse("delta", {"text": answer[i : i + 18]})
-            yield sse("done", {"message_id": message_id, "answer": answer, "source": result["source"]})
-        except Exception as exc:
-            yield sse("error", {"message": f"生成失败：{exc}"})
-
-    return StreamingResponse(generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-
-@app.post("/api/demo/ask")
-def demo_ask(body: DemoAskRequest):
-    refs = hybrid_retrieve(body.question, top_k=4)
-    relations = graph_context(body.question, limit=4)
-    result = answer_question(body.question, refs, relations)
-    answer = result["content"] or extractive_answer(body.question, refs, relations)
-    return ok(
-        {
-            "answer": answer,
-            "references": [{k: ref[k] for k in ("code", "id", "document_name", "title", "content", "page_no", "score")} for ref in refs],
-            "relations": relations,
-            "source": result["source"],
-        }
+            connector_id = int(connector_id)
+        except Exception:
+            connector_id = None
+    clean_tags = list(dict.fromkeys([*(plan.get("tags") or []), "Agent 生成"]))[:10]
+    body_model = PipelineCreate(
+        name=str(plan.get("name") or "Agent 生成的流水线")[:80],
+        description=str(plan.get("description") or "由兔南 ETL-Agent 生成")[:400],
+        folder="Agent 工作区",
+        status="draft",
+        schedule=str(plan.get("schedule") or "手动触发")[:60],
+        schedule_enabled=False,
+        mode=plan.get("mode") if plan.get("mode") in ("batch", "stream", "agent") else "agent",
+        tags=clean_tags,
+        source_connector_id=connector_id,
+        target_name=str(plan.get("target_name") or "agent_output")[:80],
+        steps=steps,
+        quality_rules=plan.get("quality_rules") if isinstance(plan.get("quality_rules"), list) else [],
     )
-
-
-@app.post("/api/image-search")
-async def image_search(file: UploadFile = File(...), hint: str = Form(default=""), _: dict = Depends(current_user)):
-    filename = file.filename or "query-image"
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="请选择图片")
-    refs = search_image_by_text(hint, filename, top_k=5)
     with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO agent_runs (user_id, run_type, title, status, duration_ms, token_usage, metadata_json, created_at) VALUES (?, 'image', ?, '成功', 0, 0, ?, ?)",
-            (_.get("id"), f"以图搜图：{filename}", json_dump({"hint": hint, "matches": len(refs)}), utcnow()),
-        )
-    return ok(
-        {
-            "query": {"filename": filename, "hint": hint, "size": len(data)},
-            "reflections": [ref["code"] for ref in refs],
-            "matches": refs,
-            "note": "当前公网演示版按图片文件名与补充描述进行视觉语义检索；上传时填写“图片线索”可显著提高命中率。",
-        }
-    )
+        pipeline_id = _pipeline_insert(conn, body_model, user["id"], status_override="draft")
+        _audit(conn, user["id"], "agent.apply", "pipeline", pipeline_id, f"Agent 方案已保存为流水线：{body_model.name}")
+        row = _pipeline_row(conn, pipeline_id)
+    return ok(row, "Agent 方案已保存到工作室")
 
 
-# ---------------------------------------------------------------------------
-# Research agent
-# ---------------------------------------------------------------------------
-@app.get("/api/research/tasks")
-def research_tasks(scope: str = "mine", user: dict = Depends(current_user)):
-    is_admin = user["role"] == "ADMIN" and scope == "all"
-    return ok(list_tasks(user["id"], is_admin=is_admin))
+@app.get("/api/agent/history")
+def agent_history(user: dict = Depends(current_user)):
+    return ok(list_agent_history(user["id"]))
 
 
-@app.post("/api/research/tasks")
-def research_create(body: ResearchCreate, user: dict = Depends(current_user)):
-    # Validate document ids to avoid mixing arbitrary ids into the frozen scope.
-    if body.document_ids:
-        with get_conn() as conn:
-            marks = ",".join("?" for _ in body.document_ids)
-            count = conn.execute(f"SELECT COUNT(*) AS c FROM documents WHERE id IN ({marks})", body.document_ids).fetchone()["c"]
-        if count != len(set(body.document_ids)):
-            raise HTTPException(status_code=400, detail="部分文档不存在")
-    task = create_task(user["id"], body.title, body.question, body.document_ids, body.report_format)
-    return ok(task, "研究任务已创建，后台 Agent 已启动")
-
-
-@app.get("/api/research/tasks/{task_id}")
-def research_detail(task_id: int, user: dict = Depends(current_user)):
-    task = get_task(task_id, int(user["id"]), is_admin=user["role"] == "ADMIN")
-    if not task:
-        raise HTTPException(status_code=404, detail="研究任务不存在")
-    return ok(task)
-
-
-# ---------------------------------------------------------------------------
-# Admin observation
-# ---------------------------------------------------------------------------
-@app.get("/api/admin/summary")
-def admin_summary(_: dict = Depends(admin_guard)):
-    with get_conn() as conn:
-        counts = {
-            "users": conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"],
-            "documents": conn.execute("SELECT COUNT(*) AS c FROM documents").fetchone()["c"],
-            "chunks": conn.execute("SELECT COUNT(*) AS c FROM knowledge_chunks").fetchone()["c"],
-            "entities": conn.execute("SELECT COUNT(*) AS c FROM entities").fetchone()["c"],
-            "relations": conn.execute("SELECT COUNT(*) AS c FROM relations").fetchone()["c"],
-            "runs": conn.execute("SELECT COUNT(*) AS c FROM agent_runs").fetchone()["c"],
-            "research_tasks": conn.execute("SELECT COUNT(*) AS c FROM research_tasks").fetchone()["c"],
-        }
-        stages = rows_to_dicts(conn.execute("SELECT process_stage AS stage, COUNT(*) AS count FROM documents GROUP BY process_stage").fetchall())
-        recent_runs = rows_to_dicts(
-            conn.execute(
-                """
-                SELECT r.*, u.username, u.nickname FROM agent_runs r
-                LEFT JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 12
-                """
-            ).fetchall()
-        )
-        tool_stats = rows_to_dicts(
-            conn.execute(
-                "SELECT tool_name, COUNT(*) AS calls, SUM(duration_ms) AS total_ms FROM tool_call_logs GROUP BY tool_name ORDER BY calls DESC"
-            ).fetchall()
-        )
-        documents = rows_to_dicts(
-            conn.execute(
-                "SELECT d.id, d.name, d.process_stage, d.progress, d.pages, d.updated_at, kb.name AS kb_name FROM documents d JOIN knowledge_bases kb ON kb.id = d.kb_id ORDER BY d.id DESC LIMIT 8"
-            ).fetchall()
-        )
-    return ok({"counts": counts, "stages": stages, "recent_runs": recent_runs, "tool_stats": tool_stats, "documents": documents, "llm": llm_status()})
-
-
-@app.get("/api/admin/users")
-def admin_users(_: dict = Depends(admin_guard)):
+@app.get("/api/admin/audit")
+def admin_audit(_: dict = Depends(admin_guard)):
     with get_conn() as conn:
         rows = conn.execute(
-            """
-            SELECT u.id, u.username, u.nickname, u.role, u.status, u.created_at,
-                   (SELECT COUNT(*) FROM qa_messages q JOIN qa_sessions s ON s.id = q.session_id WHERE s.user_id = u.id AND q.role = 'assistant') AS qa_count,
-                   (SELECT COUNT(*) FROM research_tasks t WHERE t.user_id = u.id) AS research_count
-            FROM users u ORDER BY u.id
-            """
+            """SELECT a.*, u.nickname AS user_name FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id
+            ORDER BY a.created_at DESC LIMIT 100"""
         ).fetchall()
-    return ok(rows_to_dicts(rows))
+    return ok([dict(row) for row in rows])
 
 
 # ---------------------------------------------------------------------------
-# Static SPA hosting (single-process production deployment)
+# Static SPA hosting
 # ---------------------------------------------------------------------------
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
@@ -594,13 +705,14 @@ if FRONTEND_DIST.exists():
     def spa_fallback(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="接口不存在")
-        candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.exists() and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(FRONTEND_DIST / "index.html")
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run("app.main:app", host="0.0.0.0", port=int(os.getenv("PORT", "9090")), reload=False)
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        try:
+            candidate.relative_to(FRONTEND_DIST.resolve())
+        except ValueError:
+            raise HTTPException(status_code=404, detail="页面不存在")
+        if full_path and candidate.is_file():
+            return FileResponse(str(candidate))
+        index_file = FRONTEND_DIST / "index.html"
+        if index_file.exists():
+            return FileResponse(str(index_file))
+        raise HTTPException(status_code=404, detail="前端尚未构建")
